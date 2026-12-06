@@ -154,23 +154,24 @@ fn to_parquet_compression(arg: CompressionArg) -> ParquetCompression {
     }
 }
 
-async fn resolve_target_metas(
+enum ReplayCandidate {
+    Ready(ReplayMeta),
+    PendingSalt(u64),
+}
+
+async fn discover_target_candidates(
     client: &OpenDotaClient,
     lookup: TargetLookup,
-) -> Result<Vec<ReplayMeta>> {
+) -> Result<Vec<ReplayCandidate>> {
     match (lookup.match_id, lookup.cluster, lookup.salt) {
-        (Some(match_id), Some(cluster), Some(replay_salt)) => Ok(vec![ReplayMeta {
-            match_id,
-            cluster,
-            replay_salt,
-        }]),
-        (Some(match_id), None, None) => {
-            let resolved = client.fetch_replay_metadata(&[match_id]).await?;
-            if resolved.is_empty() {
-                bail!("no cluster/replay_salt returned by OpenDota for match {match_id}");
-            }
-            Ok(resolved)
+        (Some(match_id), Some(cluster), Some(replay_salt)) => {
+            Ok(vec![ReplayCandidate::Ready(ReplayMeta {
+                match_id,
+                cluster,
+                replay_salt,
+            })])
         }
+        (Some(match_id), None, None) => Ok(vec![ReplayCandidate::PendingSalt(match_id)]),
         (Some(_), _, _) => {
             bail!("specify either all of --match-id/--cluster/--salt or --match-id alone");
         }
@@ -192,27 +193,42 @@ async fn resolve_target_metas(
                 target_matches: lookup.limit,
             };
             let matches = client.discover_matches(&query).await?;
-            if matches.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            let mut ready = Vec::new();
-            let mut missing_salt_ids = Vec::new();
-            for m in matches {
-                if let (Some(cluster), Some(replay_salt)) = (m.cluster, m.replay_salt) {
-                    ready.push(ReplayMeta {
+            Ok(matches
+                .into_iter()
+                .map(|m| match (m.cluster, m.replay_salt) {
+                    (Some(cluster), Some(replay_salt)) => ReplayCandidate::Ready(ReplayMeta {
                         match_id: m.match_id,
                         cluster,
                         replay_salt,
-                    });
-                } else {
-                    missing_salt_ids.push(m.match_id);
+                    }),
+                    _ => ReplayCandidate::PendingSalt(m.match_id),
+                })
+                .collect())
+        }
+    }
+}
+
+async fn resolve_candidate_meta(
+    client: &OpenDotaClient,
+    candidate: ReplayCandidate,
+) -> Option<ReplayMeta> {
+    match candidate {
+        ReplayCandidate::Ready(meta) => Some(meta),
+        ReplayCandidate::PendingSalt(match_id) => {
+            match client.fetch_replay_metadata(&[match_id]).await {
+                Ok(mut metas) => {
+                    if metas.is_empty() {
+                        warn!(match_id, "no cluster/replay_salt returned; skipping");
+                        None
+                    } else {
+                        Some(metas.remove(0))
+                    }
+                }
+                Err(err) => {
+                    warn!(match_id, %err, "failed to resolve replay metadata; skipping");
+                    None
                 }
             }
-            if !missing_salt_ids.is_empty() {
-                ready.extend(client.fetch_replay_metadata(&missing_salt_ids).await?);
-            }
-            Ok(ready)
         }
     }
 }
@@ -323,7 +339,7 @@ async fn run_stream_check(
     let client = OpenDotaClient::with_observer(cfg.clone(), observer.clone())?;
     let downloader = ReplayDownloader::with_observer(cfg, observer)?;
 
-    let metas = resolve_target_metas(
+    let candidates = discover_target_candidates(
         &client,
         TargetLookup {
             match_id: args.match_id,
@@ -340,12 +356,15 @@ async fn run_stream_check(
     )
     .await?;
 
-    if metas.is_empty() {
+    if candidates.is_empty() {
         info!("no matching Invoker games found");
         return Ok(());
     }
 
-    for meta in metas {
+    for candidate in candidates {
+        let Some(meta) = resolve_candidate_meta(&client, candidate).await else {
+            continue;
+        };
         let outcome = downloader
             .stream_and_process(&meta, |reader| -> anyhow::Result<[u8; 8]> {
                 let mut magic = [0u8; 8];
@@ -606,17 +625,31 @@ async fn stream_and_process_replays(
     let parser_cfg = build_parser_config(parser_opts);
     let parser = Arc::new(Source2ReplayParser::with_observer(parser_cfg, parse_observer));
 
-    let metas = resolve_target_metas(&client, TargetLookup::from(stream)).await?;
+    let candidates = discover_target_candidates(&client, TargetLookup::from(stream)).await?;
 
-    if metas.is_empty() {
+    if candidates.is_empty() {
         info!("no matching Invoker games found");
         return Ok(());
     }
 
+    let ready_count = candidates
+        .iter()
+        .filter(|c| matches!(c, ReplayCandidate::Ready(_)))
+        .count();
+    info!(
+        total_candidates = candidates.len(),
+        ready_salts = ready_count,
+        lazy_salts = candidates.len() - ready_count,
+        "starting lazy stream pipeline"
+    );
+
     let mut parsed_count = 0usize;
     let mut skipped_non_mid = 0usize;
 
-    for meta in metas {
+    for candidate in candidates {
+        let Some(meta) = resolve_candidate_meta(&client, candidate).await else {
+            continue;
+        };
         let in_mem = match downloader.download_to_memory(&meta).await {
             Ok(data) => data,
             Err(err) => {

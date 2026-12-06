@@ -555,6 +555,19 @@ mod tests {
             .filter(|r| r.starts_with("/api/replays"))
             .count();
         assert_eq!(replays_calls, 1);
+
+        // Batch of 3 invokes `/api/explorer` once; single-ID lookup skips `/api/explorer`.
+        let explorer_calls = reqs
+            .iter()
+            .filter(|r| r.starts_with("/api/explorer"))
+            .count();
+        assert_eq!(explorer_calls, 1);
+
+        assert_eq!(crate::opendota::rate_limit_backoff(0), Duration::from_secs(15));
+        assert_eq!(crate::opendota::rate_limit_backoff(1), Duration::from_secs(30));
+        assert_eq!(crate::opendota::rate_limit_backoff(2), Duration::from_secs(45));
+        assert_eq!(crate::opendota::rate_limit_backoff(3), Duration::from_secs(60));
+        assert_eq!(crate::opendota::rate_limit_backoff(4), Duration::from_secs(60));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

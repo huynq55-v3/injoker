@@ -313,29 +313,31 @@ impl OpenDotaClient {
         }
 
         let mut found: HashMap<u64, ReplayMeta> = HashMap::new();
-        let id_list = chunk
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT match_id, cluster, replay_salt FROM matches WHERE match_id IN ({id_list})"
-        );
-        if let Ok(explorer_url) = self.build_explorer_url(&sql)
-            && let Ok(resp) = self
-                .get_json_with_retry::<ExplorerSaltResponse>(&explorer_url)
-                .await
-        {
-            for row in resp.rows {
-                if let (Some(cluster), Some(replay_salt)) = (row.cluster, row.replay_salt) {
-                    found.insert(
-                        row.match_id,
-                        ReplayMeta {
-                            match_id: row.match_id,
-                            cluster,
-                            replay_salt,
-                        },
-                    );
+        if chunk.len() >= 2 {
+            let id_list = chunk
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT match_id, cluster, replay_salt FROM matches WHERE match_id IN ({id_list})"
+            );
+            if let Ok(explorer_url) = self.build_explorer_url(&sql)
+                && let Ok(resp) = self
+                    .get_json_with_retry::<ExplorerSaltResponse>(&explorer_url)
+                    .await
+            {
+                for row in resp.rows {
+                    if let (Some(cluster), Some(replay_salt)) = (row.cluster, row.replay_salt) {
+                        found.insert(
+                            row.match_id,
+                            ReplayMeta {
+                                match_id: row.match_id,
+                                cluster,
+                                replay_salt,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -358,7 +360,12 @@ impl OpenDotaClient {
                         );
                     }
                 }
-                Err(DownloadError::HttpStatus { status: 404, .. }) => {}
+                Err(err @ DownloadError::RateLimited { .. }) => return Err(err),
+                Err(
+                    DownloadError::HttpStatus { .. }
+                    | DownloadError::JsonParse { .. }
+                    | DownloadError::Http(_),
+                ) => {}
                 Err(err) => return Err(err),
             }
         }
@@ -443,7 +450,24 @@ impl OpenDotaClient {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
+                        let proactive_pause = resp
+                            .headers()
+                            .get("x-rate-limit-remaining-minute")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                            .and_then(|rem| {
+                                if rem <= 1 {
+                                    Some(Duration::from_secs(15))
+                                } else if rem == 2 {
+                                    Some(Duration::from_secs(5))
+                                } else {
+                                    None
+                                }
+                            });
                         let bytes = resp.bytes().await?;
+                        if let Some(pause) = proactive_pause {
+                            tokio::time::sleep(pause).await;
+                        }
                         return serde_json::from_slice::<T>(&bytes).map_err(|source| {
                             DownloadError::JsonParse {
                                 url: url.to_string(),
@@ -468,7 +492,7 @@ impl OpenDotaClient {
 
                         let backoff = retry_after_secs
                             .map(Duration::from_secs)
-                            .unwrap_or_else(|| backoff_duration(attempt));
+                            .unwrap_or_else(|| rate_limit_backoff(attempt));
                         attempt += 1;
                         self.observer.on_event(DownloadEvent::HttpRetry {
                             url: url.to_string(),
@@ -525,6 +549,11 @@ impl OpenDotaClient {
 pub(crate) fn backoff_duration(attempt: u32) -> Duration {
     let secs = 1u64 << attempt.min(5);
     Duration::from_secs(secs)
+}
+
+pub(crate) fn rate_limit_backoff(attempt: u32) -> Duration {
+    let steps = u64::from(attempt.saturating_add(1).min(4));
+    Duration::from_secs(steps * 15)
 }
 
 #[derive(Debug, Deserialize)]

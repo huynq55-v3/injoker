@@ -41,10 +41,10 @@ impl Default for DownloaderConfig {
             valve_cdn_template: "http://replay{cluster}.valve.net/570/{match_id}_{replay_salt}.dem.bz2"
                 .to_owned(),
             api_key: None,
-            max_requests_per_minute: 60,
-            rate_limit_burst: 5,
+            max_requests_per_minute: 50,
+            rate_limit_burst: 1,
             replay_batch_size: 50,
-            max_retries: 3,
+            max_retries: 5,
             request_timeout: Duration::from_secs(30),
             download_timeout: Duration::from_secs(300),
             max_decompressed_bytes: 512 * 1024 * 1024,
