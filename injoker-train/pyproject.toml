@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "injoker-train"
+version = "0.1.0"
+description = "Two-stage Spatial-Temporal Decision Transformer trainer for Dota 2 Invoker (Parquet schema v2)"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.0.0",
+    "pyarrow>=15.0.0",
+    "numpy>=1.26.0",
+]
+
+[project.scripts]
+injoker-train = "injoker_train.train:main"
+injoker-eval = "injoker_train.eval:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

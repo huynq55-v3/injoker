@@ -1,0 +1,18 @@
+[package]
+name = "injoker-exporter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+injoker-core.workspace = true
+injoker-normalizer.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+parquet.workspace = true
+
+[dev-dependencies]
+injoker-parser.workspace = true

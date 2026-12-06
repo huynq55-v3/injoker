@@ -1,0 +1,12 @@
+[package]
+name = "injoker-normalizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+injoker-core.workspace = true
+injoker-parser.workspace = true
+serde.workspace = true
+thiserror.workspace = true

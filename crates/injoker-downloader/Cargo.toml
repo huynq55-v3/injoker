@@ -1,0 +1,21 @@
+[package]
+name = "injoker-downloader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+injoker-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+rustls-graviola.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+bzip2.workspace = true
+ruzstd.workspace = true
+governor.workspace = true
+url.workspace = true

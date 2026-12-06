@@ -1,0 +1,22 @@
+[package]
+name = "injoker-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "injoker"
+path = "src/main.rs"
+
+[dependencies]
+injoker-core.workspace = true
+injoker-downloader.workspace = true
+injoker-parser.workspace = true
+injoker-normalizer.workspace = true
+injoker-exporter.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "source2-demo-protobufs"
+version = "0.6.1"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+build = false
+description = "Workspace-patched Dota 2 protobuf definitions without dev-only build dependencies"
+
+[lib]
+name = "source2_demo_protobufs"
+path = "lib.rs"
+
+[features]
+citadel = []
+cs2 = []
+dota = []
+
+[dependencies]
+prost = "0.14"
+serde = { version = "1.0", features = ["derive"] }

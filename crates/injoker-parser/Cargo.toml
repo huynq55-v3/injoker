@@ -1,0 +1,15 @@
+[package]
+name = "injoker-parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+injoker-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+source2-demo.workspace = true
+rayon.workspace = true
+bzip2.workspace = true
+ruzstd.workspace = true

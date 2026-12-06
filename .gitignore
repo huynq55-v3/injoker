@@ -1,0 +1,13 @@
+/target
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+checkpoints/
+*.pt
+*.pth
+*.dem
+*.dem.bz2
+*.dem.zst
+data/parquet/
