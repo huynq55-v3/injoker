@@ -14,7 +14,7 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 
 from injoker_train.dataset import create_dataloaders
-from injoker_train.eval import evaluate_model, move_batch_to_device
+from injoker_train.eval import evaluate_model, format_eval_report, move_batch_to_device
 from injoker_train.loss import WeightedActionLoss
 from injoker_train.model import InvokerDecisionTransformer, ModelConfig
 
@@ -140,6 +140,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--save-every", type=int, default=500)
+    p.add_argument("--qualitative-samples", type=int, default=10)
+    p.add_argument("--rtg-probe-batches", type=int, default=4)
+    p.add_argument("--no-rtg-probe", action="store_true")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument(
         "--smoke-overfit",
@@ -244,14 +247,22 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
                 )
 
             if global_step % args.eval_every == 0:
+                probe_batches = 0 if args.no_rtg_probe else args.rtg_probe_batches
                 val_metrics = evaluate_model(
-                    model, val_loader, criterion, device=device, amp_dtype=amp_dtype
+                    model,
+                    val_loader,
+                    criterion,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    rtg_probe_batches=probe_batches,
+                    qualitative_per_group=0,
                 )
                 print(
-                    f"[VAL  {global_step:05d}] val_loss={val_metrics.val_loss:.4f} | "
-                    f"overall_acc={val_metrics.overall_token_acc * 100:.2f}% | "
-                    f"combat_spell_acc={val_metrics.combat_spell_token_acc * 100:.2f}% ({val_metrics.combat_spell_tokens} tok) | "
-                    f"target_acc={val_metrics.target_token_acc * 100:.2f}% ({val_metrics.target_tokens} tok)"
+                    format_eval_report(
+                        val_metrics,
+                        header=f"VAL  {global_step:05d}",
+                        include_qualitative=False,
+                    )
                 )
                 if val_metrics.val_loss < best_val_loss:
                     best_val_loss = val_metrics.val_loss
@@ -266,15 +277,22 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
                     best_val_loss,
                 )
 
+    probe_batches = 0 if args.no_rtg_probe else args.rtg_probe_batches
     final_eval = evaluate_model(
-        model, val_loader, criterion, device=device, amp_dtype=amp_dtype
+        model,
+        val_loader,
+        criterion,
+        device=device,
+        amp_dtype=amp_dtype,
+        rtg_probe_batches=probe_batches,
+        qualitative_per_group=args.qualitative_samples,
     )
-    print(
-        f"[FINAL EVAL] val_loss={final_eval.val_loss:.4f} | "
-        f"overall_acc={final_eval.overall_token_acc * 100:.2f}% ({final_eval.total_tokens} tok) | "
-        f"combat_spell_acc={final_eval.combat_spell_token_acc * 100:.2f}% ({final_eval.combat_spell_tokens} tok) | "
-        f"target_acc={final_eval.target_token_acc * 100:.2f}% ({final_eval.target_tokens} tok)"
+    final_report = format_eval_report(
+        final_eval, header="FINAL EVAL", include_qualitative=True
     )
+    print(final_report)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "eval_report.txt").write_text(final_report + "\n", encoding="utf-8")
     save_checkpoint(out_dir / "last.pt", model, optimizer, global_step, final_eval.val_loss)
 
     return {
@@ -283,8 +301,11 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
         "final_train_loss": last_loss,
         "final_val_loss": final_eval.val_loss,
         "overall_token_acc": final_eval.overall_token_acc,
+        "overall_top3_acc": final_eval.overall_top3_acc,
         "combat_spell_token_acc": final_eval.combat_spell_token_acc,
+        "combat_spell_top3_acc": final_eval.combat_spell_top3_acc,
         "target_token_acc": final_eval.target_token_acc,
+        "target_top3_acc": final_eval.target_top3_acc,
     }
 
 

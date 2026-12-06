@@ -17,7 +17,7 @@ from injoker_train.dataset import (
     load_episodes,
     split_match_ids,
 )
-from injoker_train.eval import evaluate_model
+from injoker_train.eval import evaluate_model, format_eval_report
 from injoker_train.features import (
     FEATURE_DIMS,
     FORBIDDEN_STATE_COLUMNS,
@@ -41,7 +41,9 @@ from injoker_train.tokens import (
     VOCAB_SIZE,
     GrammarFSM,
     GrammarState,
+    decode_phrase,
     target_token_to_embed_idx,
+    token_id_to_name,
 )
 
 REAL_PARQUET = Path(__file__).resolve().parents[2] / "data" / "match_9123586091.parquet"
@@ -63,6 +65,14 @@ class PipelineAlignmentTests(unittest.TestCase):
 
         mapped = target_token_to_embed_idx(np.array([-1, 0, 193, 205, 246, 999]))
         np.testing.assert_array_equal(mapped, np.array([0, 0, 1, 13, 54, 0]))
+
+        # All 247 vocabulary IDs map to unique human-readable Dota 2 token names
+        decoded_all = [token_id_to_name(i) for i in range(VOCAB_SIZE)]
+        self.assertEqual(len(set(decoded_all)), VOCAB_SIZE)
+        self.assertEqual(
+            decode_phrase([BOS_ID, ACTION_CAST_TARGET, SPELL_START, TARGET_START + 5, EOS_ID, PAD_ID]),
+            ["CastTarget", "Spell:ColdSnap", "Target:EnemyHero(0)"],
+        )
 
     def test_status_flags_unpacking_and_loss_weights(self) -> None:
         # Bit 0 (stunned) + Bit 5 (magic immune) = 1 + 32 = 33
@@ -203,13 +213,40 @@ class PipelineAlignmentTests(unittest.TestCase):
         pad_logits = model(pad_batch)
         self.assertTrue(torch.all(torch.isfinite(pad_logits)))
 
-        # Evaluate across a slice with combat/target tokens present
+        # Evaluate full Tier-1 diagnostics across active combat/target windows
         eval_ds = torch.utils.data.Subset(ds, list(range(25, 45)))
         eval_loader = torch.utils.data.DataLoader(eval_ds, batch_size=4, shuffle=False)
-        metrics = evaluate_model(model, eval_loader, criterion, device=torch.device("cpu"))
+        metrics = evaluate_model(
+            model,
+            eval_loader,
+            criterion,
+            device=torch.device("cpu"),
+            rtg_probe_batches=2,
+            qualitative_per_group=4,
+        )
         self.assertGreater(metrics.total_tokens, 0)
         self.assertGreater(metrics.combat_spell_tokens, 0)
         self.assertGreater(metrics.target_tokens, 0)
+        self.assertGreaterEqual(metrics.overall_top3_acc, metrics.overall_token_acc)
+        self.assertGreaterEqual(metrics.combat_spell_top3_acc, metrics.combat_spell_token_acc)
+        self.assertGreaterEqual(metrics.target_top3_acc, metrics.target_token_acc)
+
+        self.assertIsNotNone(metrics.action_dist)
+        assert metrics.action_dist is not None
+        self.assertAlmostEqual(sum(metrics.action_dist.human_pct.values()), 1.0, places=4)
+        self.assertAlmostEqual(sum(metrics.action_dist.model_pct.values()), 1.0, places=4)
+
+        self.assertIsNotNone(metrics.rtg_sensitivity)
+        assert metrics.rtg_sensitivity is not None
+        self.assertGreater(metrics.rtg_sensitivity.probe_steps, 0)
+        self.assertTrue(np.isfinite(metrics.rtg_sensitivity.tv_shift))
+
+        cats = {q.category for q in metrics.qualitative_samples}
+        self.assertEqual(cats, {"combat_spell", "target_lasthit"})
+        report = format_eval_report(metrics, header="TEST EVAL", include_qualitative=True)
+        self.assertIn("[TEST EVAL DIST]", report)
+        self.assertIn("[TEST EVAL RTG ]", report)
+        self.assertIn("[TEST EVAL QUALITATIVE]", report)
         self.assertEqual(len(loader) > 0, True)
 
 

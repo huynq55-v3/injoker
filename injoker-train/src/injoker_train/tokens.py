@@ -92,6 +92,123 @@ COMBAT_SPELL_TOKEN_IDS: tuple[int, ...] = (
 MINIMAP_TOKEN_IDS: tuple[int, ...] = tuple(range(MINIMAP_X_START, MINIMAP_Y_END + 1))
 TARGET_TOKEN_IDS: tuple[int, ...] = tuple(range(TARGET_START, TARGET_END + 1))
 
+DELAY_NAMES: tuple[str, ...] = ("Wait1", "Wait2", "Wait4", "Wait8", "Wait16")
+ACTION_TYPE_NAMES: tuple[str, ...] = (
+    "MovePosition",
+    "MoveDirection",
+    "MoveGlobal",
+    "AttackMove",
+    "AttackTarget",
+    "CastNoTarget",
+    "CastPosition",
+    "CastGlobalPosition",
+    "CastTarget",
+    "CastToggle",
+    "BuyItem",
+    "Stop",
+    "HoldPosition",
+    "UpgradeAbility",
+    "PickupRune",
+)
+ORB_NAMES: tuple[str, ...] = ("Q", "W", "E")
+SPELL_NAMES: tuple[str, ...] = (
+    "ColdSnap",
+    "GhostWalk",
+    "IceWall",
+    "Emp",
+    "Tornado",
+    "Alacrity",
+    "SunStrike",
+    "ForgeSpirit",
+    "ChaosMeteor",
+    "DeafeningBlast",
+)
+ITEM_NAMES: tuple[str, ...] = (
+    "Tango",
+    "HealingSalve",
+    "Clarity",
+    "EnchantedMango",
+    "FaerieFire",
+    "IronBranch",
+    "MagicWand",
+    "Bottle",
+    "ObserverWard",
+    "SentryWard",
+    "DustOfAppearance",
+    "SmokeOfDeceit",
+    "TownPortalScroll",
+    "PhaseBoots",
+    "PowerTreads",
+    "BootsOfTravel",
+    "HandOfMidas",
+    "UrnOfShadows",
+    "SpiritVessel",
+    "WitchBlade",
+    "Parasma",
+    "RodOfAtos",
+    "Gleipnir",
+    "ForceStaff",
+    "HurricanePike",
+    "EulsScepter",
+    "WindWaker",
+    "BlinkDagger",
+    "OrchidMalevolence",
+    "Bloodthorn",
+    "BlackKingBar",
+    "LinkensSphere",
+    "ScytheOfVyse",
+    "RefresherOrb",
+    "ShivasGuard",
+    "OtherActive",
+)
+
+
+def _build_token_names() -> tuple[str, ...]:
+    names: list[str] = ["<PAD>", "<BOS>", "<EOS>"]
+    names.extend(DELAY_NAMES)
+    names.extend(ACTION_TYPE_NAMES)
+    names.extend(f"Orb:{o}" for o in ORB_NAMES)
+    names.append("Invoke")
+    names.extend(f"Spell:{s}" for s in SPELL_NAMES)
+    names.extend(f"Item:{it}" for it in ITEM_NAMES)
+    names.extend(f"Talent:{i}" for i in range(8))
+    names.extend(f"PolarAngle:{i}" for i in range(32))
+    names.extend(f"PolarDist:{i}" for i in range(16))
+    names.extend(f"MinimapX:{i}" for i in range(32))
+    names.extend(f"MinimapY:{i}" for i in range(32))
+    names.append("Target:Self")
+    names.extend(f"Target:AllyHero({i})" for i in range(4))
+    names.extend(f"Target:EnemyHero({i})" for i in range(5))
+    names.extend(f"Target:AllyCreep({i})" for i in range(16))
+    names.extend(f"Target:EnemyCreep({i})" for i in range(16))
+    names.extend(f"Target:AllyStruct({i})" for i in range(4))
+    names.extend(f"Target:EnemyStruct({i})" for i in range(4))
+    names.extend(f"Target:Rune({i})" for i in range(2))
+    names.extend(f"Target:ForgeSpirit({i})" for i in range(2))
+    assert len(names) == VOCAB_SIZE
+    return tuple(names)
+
+
+TOKEN_NAMES: tuple[str, ...] = _build_token_names()
+
+
+def token_id_to_name(token_id: int) -> str:
+    """Decodes an integer token ID (`0..246`) into a concise Dota 2 symbol."""
+    if 0 <= token_id < VOCAB_SIZE:
+        return TOKEN_NAMES[token_id]
+    return f"Unknown({token_id})"
+
+
+def decode_phrase(token_ids: list[int] | np.ndarray) -> list[str]:
+    """Decodes a sequence of action token IDs, stripping trailing `<PAD>`/`<EOS>`."""
+    out: list[str] = []
+    for raw in token_ids:
+        tid = int(raw)
+        if tid in (PAD_ID, BOS_ID, EOS_ID):
+            continue
+        out.append(token_id_to_name(tid))
+    return out
+
 
 def target_token_to_embed_idx(values: np.ndarray) -> np.ndarray:
     """Maps raw target token IDs (`193..=246`) to `1..=54`, and `-1`/invalid to `0`."""
