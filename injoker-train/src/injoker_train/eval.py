@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
+import sys
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -551,6 +552,8 @@ def format_eval_report(
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description="Evaluate an Invoker Decision Transformer checkpoint")
     parser.add_argument("--checkpoint", type=str, required=True, help="Path to saved .pt checkpoint")
     parser.add_argument("--data", type=str, required=True, help="Parquet file or shard directory")
@@ -597,7 +600,7 @@ def main() -> None:
         header=f"EVAL matches={info['val_match_ids']} win={info['val_windows']}",
         include_qualitative=True,
     )
-    print(report)
+    print(report, flush=True)
     if args.save_report:
         out_p = Path(args.save_report)
         out_p.parent.mkdir(parents=True, exist_ok=True)

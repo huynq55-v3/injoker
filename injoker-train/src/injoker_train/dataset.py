@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gc
 from pathlib import Path
+import time
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -11,7 +13,6 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from injoker_train.features import (
-    EncodedTableBatch,
     MAX_ACTION_PHRASE_LEN,
     REQUIRED_PARQUET_COLUMNS,
     encode_table_features,
@@ -93,10 +94,10 @@ def discover_parquet_files(path: str | Path) -> list[Path]:
 def load_episodes(
     data_path: str | Path,
     max_phrase_len: int = MAX_ACTION_PHRASE_LEN,
+    verbose: bool = True,
 ) -> dict[int, MatchEpisode]:
-    """Reads all Parquet shard(s), validates schema_version=2, and builds sorted MatchEpisodes."""
+    """Reads Parquet shard(s) incrementally, validates schema_version=2, and builds MatchEpisodes."""
     files = discover_parquet_files(data_path)
-    encoded_shards: list[EncodedTableBatch] = []
 
     available = set(pq.read_schema(files[0]).names)
     read_cols = [c for c in REQUIRED_PARQUET_COLUMNS if c in available]
@@ -104,35 +105,74 @@ def load_episodes(
         missing = sorted(set(REQUIRED_PARQUET_COLUMNS) - set(read_cols))
         raise ValueError(f"Parquet file {files[0]} is missing required schema v2 columns: {missing}")
 
-    for fp in files:
-        table: pa.Table = pq.read_table(fp, columns=read_cols)
-        if len(table) == 0:
-            continue
-        encoded_shards.append(encode_table_features(table, max_phrase_len=max_phrase_len))
+    t0 = time.perf_counter()
+    total_rows = 0
+    match_chunks: dict[int, list[tuple[np.ndarray, dict[str, np.ndarray]]]] = {}
 
-    if not encoded_shards:
+    for idx, fp in enumerate(files, start=1):
+        table: pa.Table = pq.read_table(fp, columns=read_cols, use_threads=False)
+        n_rows = len(table)
+        if n_rows == 0:
+            del table
+            continue
+
+        batch = encode_table_features(table, max_phrase_len=max_phrase_len)
+        del table
+
+        mids = batch.match_id
+        steps = batch.step_idx
+        unique_mids = np.unique(mids)
+        for mid_val in unique_mids:
+            mid = int(mid_val)
+            indices = np.flatnonzero(mids == mid_val)
+            match_steps = np.ascontiguousarray(steps[indices])
+            chunk_data = {
+                key: np.ascontiguousarray(getattr(batch, key)[indices])
+                for key in _EPISODE_FIELDS
+            }
+            match_chunks.setdefault(mid, []).append((match_steps, chunk_data))
+
+        total_rows += n_rows
+        del batch
+        pa.default_memory_pool().release_unused()
+        gc.collect()
+
+        if verbose:
+            elapsed = time.perf_counter() - t0
+            print(
+                f"[LOAD] shard {idx}/{len(files)} ({fp.name}) | "
+                f"matches={len(match_chunks)} rows={total_rows:,} elapsed={elapsed:.1f}s",
+                flush=True,
+            )
+
+    if total_rows == 0:
         raise ValueError(f"Loaded 0 rows across {len(files)} Parquet file(s) at {data_path}")
 
-    # Merge shards and group cleanly by match_id (handles matches spanning shard boundaries too)
-    merged: dict[str, np.ndarray] = {}
-    merged["match_id"] = np.concatenate([s.match_id for s in encoded_shards], axis=0)
-    merged["step_idx"] = np.concatenate([s.step_idx for s in encoded_shards], axis=0)
-    for key in _EPISODE_FIELDS:
-        merged[key] = np.concatenate([getattr(s, key) for s in encoded_shards], axis=0)
-
-    match_ids = merged["match_id"]
-    step_idxs = merged["step_idx"]
-    unique_matches = np.unique(match_ids)
-
     episodes: dict[int, MatchEpisode] = {}
-    for mid_val in unique_matches:
-        mid = int(mid_val)
-        row_mask = match_ids == mid_val
-        indices = np.flatnonzero(row_mask)
-        order = indices[np.argsort(step_idxs[indices], kind="stable")]
-        ep_data = {key: np.ascontiguousarray(merged[key][order]) for key in _EPISODE_FIELDS}
-        episodes[mid] = MatchEpisode(match_id=mid, length=len(order), data=ep_data)
+    for mid in sorted(match_chunks.keys()):
+        chunks = match_chunks.pop(mid)
+        if len(chunks) == 1:
+            ep_steps, ep_data = chunks[0]
+            if len(ep_steps) > 1 and np.any(ep_steps[1:] < ep_steps[:-1]):
+                order = np.argsort(ep_steps, kind="stable")
+                for key in _EPISODE_FIELDS:
+                    ep_data[key] = np.ascontiguousarray(ep_data[key][order])
+            ep_len = len(ep_steps)
+        else:
+            all_steps = np.concatenate([c[0] for c in chunks], axis=0)
+            needs_sort = len(all_steps) > 1 and np.any(all_steps[1:] < all_steps[:-1])
+            order = np.argsort(all_steps, kind="stable") if needs_sort else None
+            ep_data = {}
+            for key in _EPISODE_FIELDS:
+                merged = np.concatenate([c[1].pop(key) for c in chunks], axis=0)
+                if order is not None:
+                    merged = np.ascontiguousarray(merged[order])
+                ep_data[key] = merged
+            ep_len = len(all_steps)
+        del chunks
+        episodes[mid] = MatchEpisode(match_id=mid, length=ep_len, data=ep_data)
 
+    gc.collect()
     return episodes
 
 
@@ -219,9 +259,14 @@ class InvokerTrajectoryDataset(Dataset):
             if pad_len > 0:
                 padded = np.zeros((self.context_len, *sl.shape[1:]), dtype=sl.dtype)
                 padded[pad_len:] = sl
-                sample[key] = torch.from_numpy(padded)
+                t = torch.from_numpy(padded)
             else:
-                sample[key] = torch.from_numpy(np.array(sl, copy=True))
+                t = torch.from_numpy(np.array(sl, copy=True))
+            if t.dtype == torch.float16:
+                t = t.to(torch.float32)
+            elif t.dtype in (torch.uint8, torch.int16):
+                t = t.to(torch.long)
+            sample[key] = t
 
         return sample
 
@@ -259,6 +304,14 @@ def create_dataloaders(
         context_len=context_len,
         stride=val_stride,
     )
+
+    if num_workers > 0:
+        print(
+            f"[WARN] num_workers={num_workers} requested, but episodes are already held in RAM; "
+            "forking after PyArrow/CUDA can deadlock or duplicate memory. Forcing num_workers=0.",
+            flush=True,
+        )
+        num_workers = 0
 
     pin = torch.cuda.is_available()
     train_loader = DataLoader(

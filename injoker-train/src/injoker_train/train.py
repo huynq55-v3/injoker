@@ -7,6 +7,7 @@ from contextlib import nullcontext
 import math
 from pathlib import Path
 import random
+import sys
 import time
 import numpy as np
 import torch
@@ -155,6 +156,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def run_training(args: argparse.Namespace) -> dict[str, float]:
     set_seed(args.seed)
     device, amp_dtype, use_scaler = resolve_device_and_amp(args.amp)
+    print(f"[START] Loading dataset from {args.data} ...", flush=True)
 
     train_loader, val_loader, ds_info = create_dataloaders(
         data_path=args.data,
@@ -195,7 +197,8 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
         f"matches={ds_info['num_matches']} (train={len(ds_info['train_match_ids'])}, "
         f"val={len(ds_info['val_match_ids'])}) | "
         f"windows=(train={ds_info['train_windows']}, val={ds_info['val_windows']}) | "
-        f"rows={ds_info['total_rows']}"
+        f"rows={ds_info['total_rows']}",
+        flush=True,
     )
 
     out_dir = Path(args.output_dir)
@@ -243,7 +246,8 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
                 elapsed = time.perf_counter() - t0
                 print(
                     f"[STEP {global_step:05d}/{total_steps:05d}] "
-                    f"loss={loss_val:.4f} grad_norm={grad_norm:.3f} lr={lr_now:.2e} elapsed={elapsed:.1f}s"
+                    f"loss={loss_val:.4f} grad_norm={grad_norm:.3f} lr={lr_now:.2e} elapsed={elapsed:.1f}s",
+                    flush=True,
                 )
 
             if global_step % args.eval_every == 0:
@@ -262,7 +266,8 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
                         val_metrics,
                         header=f"VAL  {global_step:05d}",
                         include_qualitative=False,
-                    )
+                    ),
+                    flush=True,
                 )
                 if val_metrics.val_loss < best_val_loss:
                     best_val_loss = val_metrics.val_loss
@@ -290,7 +295,7 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
     final_report = format_eval_report(
         final_eval, header="FINAL EVAL", include_qualitative=True
     )
-    print(final_report)
+    print(final_report, flush=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "eval_report.txt").write_text(final_report + "\n", encoding="utf-8")
     save_checkpoint(out_dir / "last.pt", model, optimizer, global_step, final_eval.val_loss)
@@ -310,6 +315,8 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
 
 
 def main(argv: list[str] | None = None) -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     args = parse_args(argv)
     run_training(args)
 

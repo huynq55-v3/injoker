@@ -230,32 +230,36 @@ def _encode_action_phrases(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Pads variable `action_token_ids` lists into `(action_in, action_target)` `[N, L]`."""
     n = len(table)
-    action_in = np.full((n, max_phrase_len), PAD_ID, dtype=np.int64)
-    action_target = np.full((n, max_phrase_len), PAD_ID, dtype=np.int64)
+    action_in = np.full((n, max_phrase_len), PAD_ID, dtype=np.int16)
+    action_target = np.full((n, max_phrase_len), PAD_ID, dtype=np.int16)
+    if n == 0:
+        return action_in, action_target
 
     col = table.column("action_token_ids").combine_chunks()
     offsets = np.asarray(col.offsets.to_numpy(zero_copy_only=False), dtype=np.int64)
-    values = np.asarray(col.values.to_numpy(zero_copy_only=False), dtype=np.int64)
+    values = np.asarray(col.values.to_numpy(zero_copy_only=False), dtype=np.int16)
 
     max_tokens = max_phrase_len - 1
-    for i in range(n):
-        start, end = int(offsets[i]), int(offsets[i + 1])
-        phrase = values[start:end]
-        if len(phrase) > max_tokens:
-            phrase = phrase[:max_tokens]
-        m = len(phrase)
-        action_in[i, 0] = BOS_ID
-        if m > 0:
-            action_in[i, 1 : 1 + m] = phrase
-            action_target[i, :m] = phrase
-        action_target[i, m] = EOS_ID
+    starts = offsets[:-1]
+    lengths = np.clip(offsets[1:] - starts, 0, max_tokens)
+
+    action_in[:, 0] = BOS_ID
+    action_target[np.arange(n), lengths] = EOS_ID
+
+    for k in range(max_tokens):
+        mask = lengths > k
+        if not np.any(mask):
+            break
+        toks = values[starts[mask] + k]
+        action_in[mask, 1 + k] = toks
+        action_target[mask, k] = toks
 
     return action_in, action_target
 
 
 def _encode_public_item_ids(raw_ids: np.ndarray, present_mask: np.ndarray) -> np.ndarray:
     out = np.where(raw_ids >= 0, raw_ids + 1, 0)
-    out = np.clip(out, 0, ITEM_EMBED_VOCAB_SIZE - 1).astype(np.int64)
+    out = np.clip(out, 0, ITEM_EMBED_VOCAB_SIZE - 1).astype(np.uint8)
     out[~present_mask] = 0
     return out
 
@@ -265,7 +269,7 @@ def _encode_creeps(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     present = raw[..., 0] > 0.5
     kind_raw = np.rint(raw[..., 1]).astype(np.int64)
-    kinds = np.where(present, np.clip(kind_raw, 0, 5) + 1, 0).astype(np.int64)
+    kinds = np.where(present, np.clip(kind_raw, 0, 5) + 1, 0).astype(np.uint8)
 
     x = raw[..., 2]
     y = raw[..., 3]
@@ -291,7 +295,7 @@ def _encode_creeps(
     ).astype(np.float32)
     cont = np.nan_to_num(cont, nan=0.0, posinf=1.0, neginf=-1.0)
     cont *= present[..., None].astype(np.float32)
-    return cont, kinds, present
+    return cont.astype(np.float16), kinds, present
 
 
 def _encode_structures(
@@ -300,7 +304,7 @@ def _encode_structures(
     # [present, kind(0..3), tier, x, y, z, hp_ratio, is_alive, target_ref]
     present = raw[..., 0] > 0.5
     kind_raw = np.rint(raw[..., 1]).astype(np.int64)
-    kinds = np.where(present, np.clip(kind_raw, 0, 3) + 1, 0).astype(np.int64)
+    kinds = np.where(present, np.clip(kind_raw, 0, 3) + 1, 0).astype(np.uint8)
 
     tier = np.clip(raw[..., 2], 0.0, 4.0) / 4.0
     x = raw[..., 3]
@@ -308,7 +312,7 @@ def _encode_structures(
     z = raw[..., 5]
     hp_ratio = np.clip(raw[..., 6], 0.0, 1.0)
     is_alive = (raw[..., 7] > 0.5).astype(np.float32)
-    targets = target_token_to_embed_idx(np.rint(raw[..., 8]).astype(np.int64))
+    targets = target_token_to_embed_idx(np.rint(raw[..., 8]).astype(np.int64)).astype(np.uint8)
     targets[~present] = 0
     has_target = (targets > 0).astype(np.float32)
 
@@ -329,7 +333,7 @@ def _encode_structures(
     ).astype(np.float32)
     cont = np.nan_to_num(cont, nan=0.0, posinf=1.0, neginf=-1.0)
     cont *= present[..., None].astype(np.float32)
-    return cont, kinds, targets, present
+    return cont.astype(np.float16), kinds, targets, present
 
 
 def validate_parquet_schema(table: pa.Table) -> None:
@@ -367,7 +371,7 @@ def encode_table_features(
     roshan_timer = np.clip(np.maximum(roshan_raw, 0.0) / 660.0, 0.0, 1.5).astype(np.float32)
     aegis_target_idx = target_token_to_embed_idx(
         _scalar_col(table, "aegis_holder_target_id", np.int64)
-    )
+    ).astype(np.uint8)
 
     inv_pos = _sanitize_float(_fixed_list_col(table, "inv_pos", (3,), np.float32))
     inv_xy = inv_pos[:, :2]
@@ -397,9 +401,9 @@ def encode_table_features(
 
     inv_orb_levels = _fixed_list_col(table, "inv_orb_levels", (3,), np.float32) / 10.0
     raw_orbs = _fixed_list_col(table, "inv_active_orbs", (3,), np.int64)
-    inv_active_orbs = np.where(raw_orbs >= 0, np.clip(raw_orbs, 0, 2) + 1, 0).astype(np.int64)
+    inv_active_orbs = np.where(raw_orbs >= 0, np.clip(raw_orbs, 0, 2) + 1, 0).astype(np.uint8)
     raw_slots = _fixed_list_col(table, "inv_invoked_slots", (2,), np.int64)
-    inv_invoked_slots = np.where(raw_slots >= 0, np.clip(raw_slots, 0, 9) + 1, 0).astype(np.int64)
+    inv_invoked_slots = np.where(raw_slots >= 0, np.clip(raw_slots, 0, 9) + 1, 0).astype(np.uint8)
     inv_invoke_cd = np.clip(_sanitize_float(_scalar_col(table, "inv_invoke_cooldown", np.float32), CD_SCALE), 0.0, 1.5)[:, None]
     inv_spell_cds = np.clip(_sanitize_float(_fixed_list_col(table, "inv_spell_cooldowns", (10,), np.float32), CD_SCALE), 0.0, 2.0)
 
@@ -460,13 +464,13 @@ def encode_table_features(
         [self_scalar_block, inv_orb_levels, inv_invoke_cd, inv_spell_cds, inv_flags],
         axis=-1,
     ).astype(np.float32)
-    self_cont = np.nan_to_num(self_cont, nan=0.0, posinf=1.0, neginf=-1.0)
+    self_cont = np.nan_to_num(self_cont, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float16)
 
     # Invoker items [N, 11, 5] -> [present, item_id, cd, charges, ready]
     inv_items_raw = _sanitize_float(_fixed_list_col(table, "inv_items_features", (NUM_INVOKER_ITEM_SLOTS, 5), np.float32))
     inv_item_mask = inv_items_raw[..., 0] > 0.5
     inv_item_raw_ids = np.rint(inv_items_raw[..., 1]).astype(np.int64)
-    inv_item_ids = np.where(inv_item_mask, np.clip(inv_item_raw_ids, 0, 35) + 1, 0).astype(np.int64)
+    inv_item_ids = np.where(inv_item_mask, np.clip(inv_item_raw_ids, 0, 35) + 1, 0).astype(np.uint8)
     inv_item_cont = np.stack(
         [
             inv_item_mask.astype(np.float32),
@@ -477,13 +481,14 @@ def encode_table_features(
         axis=-1,
     ).astype(np.float32)
     inv_item_cont *= inv_item_mask[..., None].astype(np.float32)
+    inv_item_cont = inv_item_cont.astype(np.float16)
 
     # Allies [N, 4, 13]: [present, hero_id, x, y, z, facing, hp_ratio, mana_ratio, lvl, alive, ult_cd, tp_cd, status_flags]
     allies_raw = _sanitize_float(_fixed_list_col(table, "allies_features", (NUM_ALLY_HERO_SLOTS, 13), np.float32))
     allies_mask = allies_raw[..., 0] > 0.5
     allies_hero_ids = np.where(
         allies_mask, np.clip(np.rint(allies_raw[..., 1]).astype(np.int64), 0, HERO_VOCAB_SIZE - 1), 0
-    ).astype(np.int64)
+    ).astype(np.int16)
     allies_flags = unpack_status_flags(np.rint(allies_raw[..., 12]).astype(np.int64))
     allies_cont = np.concatenate(
         [
@@ -512,6 +517,7 @@ def encode_table_features(
     ).astype(np.float32)
     allies_cont = np.nan_to_num(allies_cont, nan=0.0, posinf=1.0, neginf=-1.0)
     allies_cont *= allies_mask[..., None].astype(np.float32)
+    allies_cont = allies_cont.astype(np.float16)
     allies_item_ids = _encode_public_item_ids(
         _fixed_list_col(table, "allies_item_ids", (NUM_ALLY_HERO_SLOTS, NUM_PUBLIC_ITEM_SLOTS), np.int64),
         allies_mask,
@@ -522,7 +528,7 @@ def encode_table_features(
     enemies_mask = enemies_raw[..., 0] > 0.5
     enemies_hero_ids = np.where(
         enemies_mask, np.clip(np.rint(enemies_raw[..., 1]).astype(np.int64), 0, HERO_VOCAB_SIZE - 1), 0
-    ).astype(np.int64)
+    ).astype(np.int16)
     enemies_flags = unpack_status_flags(np.rint(enemies_raw[..., 17]).astype(np.int64))
     enemies_cont = np.concatenate(
         [
@@ -556,6 +562,7 @@ def encode_table_features(
     ).astype(np.float32)
     enemies_cont = np.nan_to_num(enemies_cont, nan=0.0, posinf=1.0, neginf=-1.0)
     enemies_cont *= enemies_mask[..., None].astype(np.float32)
+    enemies_cont = enemies_cont.astype(np.float16)
     enemies_item_ids = _encode_public_item_ids(
         _fixed_list_col(table, "enemies_item_ids", (NUM_ENEMY_HERO_SLOTS, NUM_PUBLIC_ITEM_SLOTS), np.int64),
         enemies_mask,
@@ -582,6 +589,7 @@ def encode_table_features(
     ).astype(np.float32)
     forge_cont = np.nan_to_num(forge_cont, nan=0.0, posinf=1.0, neginf=-1.0)
     forge_cont *= forge_mask[..., None].astype(np.float32)
+    forge_cont = forge_cont.astype(np.float16)
 
     ally_creeps_cont, ally_creeps_kinds, ally_creeps_mask = _encode_creeps(
         _sanitize_float(_fixed_list_col(table, "ally_creeps_features", (NUM_CREEP_SLOTS, 8), np.float32)),
@@ -603,7 +611,7 @@ def encode_table_features(
     # Projectiles [N, 12, 7]: [present, is_ally, x, y, z, move_speed, target_ref]
     proj_raw = _sanitize_float(_fixed_list_col(table, "projectiles_features", (NUM_PROJECTILE_SLOTS, 7), np.float32))
     proj_mask = proj_raw[..., 0] > 0.5
-    proj_targets = target_token_to_embed_idx(np.rint(proj_raw[..., 6]).astype(np.int64))
+    proj_targets = target_token_to_embed_idx(np.rint(proj_raw[..., 6]).astype(np.int64)).astype(np.uint8)
     proj_targets[~proj_mask] = 0
     proj_cont = np.stack(
         [
@@ -620,13 +628,14 @@ def encode_table_features(
     ).astype(np.float32)
     proj_cont = np.nan_to_num(proj_cont, nan=0.0, posinf=1.0, neginf=-1.0)
     proj_cont *= proj_mask[..., None].astype(np.float32)
+    proj_cont = proj_cont.astype(np.float16)
 
     # Runes [N, 2, 5]: [present, rune_type, x, y, z]
     rune_raw = _sanitize_float(_fixed_list_col(table, "runes_features", (NUM_RUNE_SLOTS, 5), np.float32))
     rune_mask = rune_raw[..., 0] > 0.5
     rune_types = np.where(
         rune_mask, np.clip(np.rint(rune_raw[..., 1]).astype(np.int64), 0, 10) + 1, 0
-    ).astype(np.int64)
+    ).astype(np.uint8)
     rune_cont = np.stack(
         [
             rune_mask.astype(np.float32),
@@ -640,6 +649,7 @@ def encode_table_features(
     ).astype(np.float32)
     rune_cont = np.nan_to_num(rune_cont, nan=0.0, posinf=1.0, neginf=-1.0)
     rune_cont *= rune_mask[..., None].astype(np.float32)
+    rune_cont = rune_cont.astype(np.float16)
 
     # Ally wards [N, 6, 5]: [present, is_sentry, x, y, z]
     ward_raw = _sanitize_float(_fixed_list_col(table, "ally_wards_features", (NUM_WARD_SLOTS, 5), np.float32))
@@ -657,6 +667,7 @@ def encode_table_features(
     ).astype(np.float32)
     ward_cont = np.nan_to_num(ward_cont, nan=0.0, posinf=1.0, neginf=-1.0)
     ward_cont *= ward_mask[..., None].astype(np.float32)
+    ward_cont = ward_cont.astype(np.float16)
 
     action_in, action_target = _encode_action_phrases(table, max_phrase_len=max_phrase_len)
 
