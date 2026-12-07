@@ -16,6 +16,7 @@ dependencies = [
 [project.scripts]
 injoker-train = "injoker_train.train:main"
 injoker-eval = "injoker_train.eval:main"
+injoker-serve = "injoker_train.serve:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
