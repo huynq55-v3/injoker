@@ -150,7 +150,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--rtg", type=float, default=20.0, help="Target Return-to-Go (higher = more aggressive)")
     p.add_argument("--temperature", type=float, default=0.0, help="0.0 = greedy argmax, >0 = sampling")
-    p.add_argument("--top-p", type=float, default=0.9)
+    p.add_argument(
+        "--top-p",
+        type=float,
+        default=1.0,
+        help="Nucleus sampling cutoff. Keep 1.0: each 0.15s tick is mostly Wait (often >90%%), so "
+        "top-p<1 cuts every action and the bot freezes (e.g. stood in fountain after respawn).",
+    )
     p.add_argument("--wait-bias", type=float, default=0.0, help="Logit bias applied to Wait tokens at pos=0")
     p.add_argument("--device", type=str, default="auto", choices=("auto", "cpu", "cuda"))
     p.add_argument(
