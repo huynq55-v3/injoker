@@ -57,6 +57,7 @@ from injoker_train.features import (
     Z_SCALE,
     unpack_status_flags,
 )
+from injoker_train.hp_rate import LiveHpRateTracker
 from injoker_train.model import InvokerDecisionTransformer, ModelConfig
 from injoker_train.tokens import (
     ACTION_ATTACK_MOVE,
@@ -276,10 +277,13 @@ class LiveStateEncoder:
         self.enemy_mid_key: str | None = None
         self.last_game_time: float | None = None
         self.zero_self_attacking = bool(zero_self_attacking)
+        self.hp_tracker = LiveHpRateTracker()
 
     def reset(self) -> None:
         self.enemy_mid_key = None
         self.last_game_time = None
+        if hasattr(self, "hp_tracker"):
+            self.hp_tracker.reset()
 
     def _update_mid_opponent(self, enemies: list[dict[str, Any]], game_time_sec: float) -> None:
         if self.enemy_mid_key is not None or game_time_sec > 300.0:
@@ -1054,6 +1058,20 @@ class LiveStateEncoder:
             "ward_cont": to_t(ward_cont),
             "ward_mask": to_t(ward_mask),
         }
+        hp_rates = self.hp_tracker.update(
+            {
+                "self_cont": self_cont, "allies_cont": allies_cont, "allies_mask": allies_mask,
+                "allies_hero_ids": allies_hero_ids, "enemies_cont": enemies_cont, "enemies_mask": enemies_mask,
+                "enemies_hero_ids": enemies_hero_ids, "ally_creeps_cont": ally_creeps_cont,
+                "ally_creeps_mask": ally_creeps_mask, "enemy_creeps_cont": enemy_creeps_cont,
+                "enemy_creeps_mask": enemy_creeps_mask, "ally_structs_cont": ally_structs_cont,
+                "ally_structs_mask": ally_structs_mask, "enemy_structs_cont": enemy_structs_cont,
+                "enemy_structs_mask": enemy_structs_mask,
+            },
+            game_time,
+        )
+        for key, arr in hp_rates.items():
+            batch[key] = to_t(arr)
 
         nearest_unit_dist = math.inf
         nearest_ally_creep_dist = math.inf

@@ -192,6 +192,15 @@ class EncodedTableBatch:
     action_in: np.ndarray
     action_target: np.ndarray
 
+    # HP-trend features (see hp_rate.py), float16 [N, slots]
+    self_hp_rate: np.ndarray
+    allies_hp_rate: np.ndarray
+    enemies_hp_rate: np.ndarray
+    ally_creeps_hp_rate: np.ndarray
+    enemy_creeps_hp_rate: np.ndarray
+    ally_structs_hp_rate: np.ndarray
+    enemy_structs_hp_rate: np.ndarray
+
 
 def unpack_status_flags(bits: np.ndarray) -> np.ndarray:
     """Unpacks `StatusFlags` (10 low bits) into `[..., 10]` float32 indicators."""
@@ -671,6 +680,31 @@ def encode_table_features(
 
     action_in, action_target = _encode_action_phrases(table, max_phrase_len=max_phrase_len)
 
+    from injoker_train.hp_rate import compute_hp_rates  # local import: hp_rate imports this module
+
+    hp_rates = compute_hp_rates(
+        {
+            "self_cont": self_cont,
+            "allies_cont": allies_cont,
+            "allies_mask": allies_mask,
+            "allies_hero_ids": allies_hero_ids,
+            "enemies_cont": enemies_cont,
+            "enemies_mask": enemies_mask,
+            "enemies_hero_ids": enemies_hero_ids,
+            "ally_creeps_cont": ally_creeps_cont,
+            "ally_creeps_mask": ally_creeps_mask,
+            "enemy_creeps_cont": enemy_creeps_cont,
+            "enemy_creeps_mask": enemy_creeps_mask,
+            "ally_structs_cont": ally_structs_cont,
+            "ally_structs_mask": ally_structs_mask,
+            "enemy_structs_cont": enemy_structs_cont,
+            "enemy_structs_mask": enemy_structs_mask,
+        },
+        _scalar_col(table, "game_time_sec", np.float64),
+        match_id,
+        step_idx,
+    )
+
     return EncodedTableBatch(
         match_id=match_id,
         step_idx=step_idx,
@@ -716,4 +750,5 @@ def encode_table_features(
         ward_mask=ward_mask,
         action_in=action_in,
         action_target=action_target,
+        **hp_rates,
     )

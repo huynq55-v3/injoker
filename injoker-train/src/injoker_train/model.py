@@ -50,6 +50,8 @@ class ModelConfig:
     # Trained on (state[i-1], action[i]) pairs (see pre_order.py). Serving uses it to decide whether
     # Invoker's own is_attacking can be fed as-is (True) or must be zeroed (older checkpoints).
     pre_order_state: bool = False
+    # Feed per-entity HP-trend features (hp_rate.py) to self/hero/creep/structure tokens.
+    hp_rate_features: bool = False
 
     @classmethod
     def from_preset(
@@ -137,6 +139,8 @@ class SpatialEntityEncoder(nn.Module):
         d = cfg.d_model
         self.d_model = d
         self.drop_self_facing = bool(cfg.drop_self_facing)
+        self.hp_rate_features = bool(getattr(cfg, "hp_rate_features", False))
+        hr = 1 if self.hp_rate_features else 0
 
         # Discrete ID embeddings (index 0 always reserved for empty/padding)
         self.hero_emb = nn.Embedding(HERO_VOCAB_SIZE, 32, padding_idx=0)
@@ -154,13 +158,13 @@ class SpatialEntityEncoder(nn.Module):
 
         # Entity family projections -> d_model
         self.self_proj = _make_mlp(
-            dims.self_cont + 48 + (3 * 16) + (2 * 24) + 24, d, cfg.dropout
+            dims.self_cont + 48 + (3 * 16) + (2 * 24) + 24 + hr, d, cfg.dropout
         )
-        self.ally_proj = _make_mlp(dims.ally_cont + 32 + 24, d, cfg.dropout)
-        self.enemy_proj = _make_mlp(dims.enemy_cont + 32 + 24, d, cfg.dropout)
+        self.ally_proj = _make_mlp(dims.ally_cont + 32 + 24 + hr, d, cfg.dropout)
+        self.enemy_proj = _make_mlp(dims.enemy_cont + 32 + 24 + hr, d, cfg.dropout)
         self.forge_proj = _make_mlp(dims.forge_cont, d, cfg.dropout)
-        self.creep_proj = _make_mlp(dims.creep_cont + 16, d, cfg.dropout)
-        self.struct_proj = _make_mlp(dims.struct_cont + 16 + 24, d, cfg.dropout)
+        self.creep_proj = _make_mlp(dims.creep_cont + 16 + hr, d, cfg.dropout)
+        self.struct_proj = _make_mlp(dims.struct_cont + 16 + 24 + hr, d, cfg.dropout)
         self.proj_proj = _make_mlp(dims.proj_cont + 24, d, cfg.dropout)
         self.rune_proj = _make_mlp(dims.rune_cont + 16, d, cfg.dropout)
         self.ward_proj = _make_mlp(dims.ward_cont, d, cfg.dropout)
@@ -211,6 +215,14 @@ class SpatialEntityEncoder(nn.Module):
             t = batch[name]
             return t.reshape(bk, *t.shape[2:])
 
+        def hpr(name: str) -> list[torch.Tensor]:
+            """[BK, S, 1] HP-trend channel, or nothing for models trained without it."""
+            if not self.hp_rate_features:
+                return []
+            return [flat(name).to(self_cont_dtype).unsqueeze(-1)]
+
+        self_cont_dtype = batch["self_cont"].dtype
+
         # Self-state (Invoker + 11 items + orbs + D/F spells + aegis target)
         inv_item_ids = flat("inv_item_ids")  # [BK, 11]
         inv_item_cont = flat("inv_item_cont")  # [BK, 11, 4]
@@ -234,7 +246,7 @@ class SpatialEntityEncoder(nn.Module):
             self_cont = self_cont.clone()
             self_cont[..., SELF_FACING_SLICE] = 0.0
         self_tok = self.self_proj(
-            torch.cat([self_cont, inv_item_pool, orbs_flat, slots_flat, aegis_emb], dim=-1)
+            torch.cat([self_cont, inv_item_pool, orbs_flat, slots_flat, aegis_emb] + [h.squeeze(1) for h in hpr("self_hp_rate")], dim=-1)
         ).unsqueeze(1)  # [BK, 1, D]
         self_mask = torch.ones((bk, 1), dtype=torch.bool, device=self_tok.device)
 
@@ -243,7 +255,7 @@ class SpatialEntityEncoder(nn.Module):
         ally_item_pool = _masked_mean(self.item_emb(ally_items), ally_items > 0)
         ally_tok = self.ally_proj(
             torch.cat(
-                [flat("allies_cont"), self.hero_emb(flat("allies_hero_ids")), ally_item_pool],
+                [flat("allies_cont"), self.hero_emb(flat("allies_hero_ids")), ally_item_pool, *hpr("allies_hp_rate")],
                 dim=-1,
             )
         )
@@ -254,7 +266,7 @@ class SpatialEntityEncoder(nn.Module):
         enemy_item_pool = _masked_mean(self.item_emb(enemy_items), enemy_items > 0)
         enemy_tok = self.enemy_proj(
             torch.cat(
-                [flat("enemies_cont"), self.hero_emb(flat("enemies_hero_ids")), enemy_item_pool],
+                [flat("enemies_cont"), self.hero_emb(flat("enemies_hero_ids")), enemy_item_pool, *hpr("enemies_hp_rate")],
                 dim=-1,
             )
         )
@@ -266,11 +278,17 @@ class SpatialEntityEncoder(nn.Module):
 
         # Ally & Enemy Creeps [BK, 16, D] each
         ac_tok = self.creep_proj(
-            torch.cat([flat("ally_creeps_cont"), self.creep_kind_emb(flat("ally_creeps_kinds"))], dim=-1)
+            torch.cat(
+                [flat("ally_creeps_cont"), self.creep_kind_emb(flat("ally_creeps_kinds")), *hpr("ally_creeps_hp_rate")],
+                dim=-1,
+            )
         )
         ac_mask = flat("ally_creeps_mask")
         ec_tok = self.creep_proj(
-            torch.cat([flat("enemy_creeps_cont"), self.creep_kind_emb(flat("enemy_creeps_kinds"))], dim=-1)
+            torch.cat(
+                [flat("enemy_creeps_cont"), self.creep_kind_emb(flat("enemy_creeps_kinds")), *hpr("enemy_creeps_hp_rate")],
+                dim=-1,
+            )
         )
         ec_mask = flat("enemy_creeps_mask")
 
@@ -281,6 +299,7 @@ class SpatialEntityEncoder(nn.Module):
                     flat("ally_structures_cont" if "ally_structures_cont" in batch else "ally_structs_cont"),
                     self.struct_kind_emb(flat("ally_structs_kinds")),
                     self.target_emb(flat("ally_structs_targets")),
+                    *hpr("ally_structs_hp_rate"),
                 ],
                 dim=-1,
             )
@@ -292,6 +311,7 @@ class SpatialEntityEncoder(nn.Module):
                     flat("enemy_structs_cont"),
                     self.struct_kind_emb(flat("enemy_structs_kinds")),
                     self.target_emb(flat("enemy_structs_targets")),
+                    *hpr("enemy_structs_hp_rate"),
                 ],
                 dim=-1,
             )

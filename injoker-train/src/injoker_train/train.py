@@ -151,6 +151,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-pre-order-state restores the old pairing.",
     )
     p.add_argument(
+        "--hp-rate-features",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Feed per-unit HP-trend (HP ratio change/sec, 0.5s EMA) so a context_len=1 model can "
+        "time last hits. --no-hp-rate-features trains the old input set.",
+    )
+    p.add_argument(
         "--facing-probe-batches",
         type=int,
         default=50,
@@ -197,7 +204,9 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
         d_model_override=args.d_model,
         drop_self_facing=args.drop_self_facing,
     )
-    cfg = dataclasses.replace(cfg, pre_order_state=bool(args.pre_order_state))
+    cfg = dataclasses.replace(
+        cfg, pre_order_state=bool(args.pre_order_state), hp_rate_features=bool(args.hp_rate_features)
+    )
     model = InvokerDecisionTransformer(cfg).to(device)
     param_count = model.count_parameters()
 
@@ -218,7 +227,7 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
 
     print(
         f"[INIT] device={device} amp={amp_dtype} preset={args.preset} "
-        f"ctx={args.context_len} drop_self_facing={cfg.drop_self_facing} pre_order_state={cfg.pre_order_state} "
+        f"ctx={args.context_len} drop_self_facing={cfg.drop_self_facing} pre_order_state={cfg.pre_order_state} hp_rate={cfg.hp_rate_features} "
         f"params={param_count:,} ({param_count / 1e6:.2f}M) | "
         f"matches={ds_info['num_matches']} (train={len(ds_info['train_match_ids'])}, "
         f"val={len(ds_info['val_match_ids'])}) | "

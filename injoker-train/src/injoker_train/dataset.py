@@ -61,6 +61,13 @@ _EPISODE_FIELDS: tuple[str, ...] = (
     "rune_mask",
     "ward_cont",
     "ward_mask",
+    "self_hp_rate",
+    "allies_hp_rate",
+    "enemies_hp_rate",
+    "ally_creeps_hp_rate",
+    "enemy_creeps_hp_rate",
+    "ally_structs_hp_rate",
+    "enemy_structs_hp_rate",
     "action_in",
     "action_target",
 )
