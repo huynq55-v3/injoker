@@ -136,6 +136,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--invoke-weight", type=float, default=5.0)
     p.add_argument("--attack-target-weight", type=float, default=3.5)
     p.add_argument("--target-weight", type=float, default=4.0)
+    p.add_argument(
+        "--drop-self-facing",
+        action="store_true",
+        help="Zero Invoker's own facing input (fixes the 'walk where you face' shortcut of checkpoint5000)",
+    )
+    p.add_argument(
+        "--facing-probe-batches",
+        type=int,
+        default=50,
+        help="Val batches used for the facing-blind MoveAngle probe (0 disables)",
+    )
     p.add_argument("--amp", choices=("auto", "bf16", "fp16", "none"), default="auto")
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--log-every", type=int, default=10)
@@ -171,7 +182,10 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
     )
 
     cfg = ModelConfig.from_preset(
-        args.preset, context_len=args.context_len, d_model_override=args.d_model
+        args.preset,
+        context_len=args.context_len,
+        d_model_override=args.d_model,
+        drop_self_facing=args.drop_self_facing,
     )
     model = InvokerDecisionTransformer(cfg).to(device)
     param_count = model.count_parameters()
@@ -193,6 +207,7 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
 
     print(
         f"[INIT] device={device} amp={amp_dtype} preset={args.preset} "
+        f"ctx={args.context_len} drop_self_facing={cfg.drop_self_facing} "
         f"params={param_count:,} ({param_count / 1e6:.2f}M) | "
         f"matches={ds_info['num_matches']} (train={len(ds_info['train_match_ids'])}, "
         f"val={len(ds_info['val_match_ids'])}) | "
@@ -260,6 +275,7 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
                     amp_dtype=amp_dtype,
                     rtg_probe_batches=probe_batches,
                     qualitative_per_group=0,
+                    facing_probe_batches=args.facing_probe_batches,
                 )
                 print(
                     format_eval_report(
@@ -291,6 +307,7 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
         amp_dtype=amp_dtype,
         rtg_probe_batches=probe_batches,
         qualitative_per_group=args.qualitative_samples,
+        facing_probe_batches=args.facing_probe_batches,
     )
     final_report = format_eval_report(
         final_eval, header="FINAL EVAL", include_qualitative=True

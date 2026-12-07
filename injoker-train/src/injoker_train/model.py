@@ -25,6 +25,8 @@ from injoker_train.tokens import PAD_ID, TARGET_REF_NUM_EMBEDDINGS, VOCAB_SIZE
 # + 4 AllyStruct + 4 EnemyStruct + 12 Projectiles + 2 Runes + 6 AllyWards = 72
 NUM_SPATIAL_TOKENS: int = 72
 NUM_ENTITY_TYPES: int = 11
+# sin/cos of Invoker facing inside `self_cont` (see features.encode_table_features).
+SELF_FACING_SLICE = slice(9, 11)
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,10 @@ class ModelConfig:
     context_len: int = 32
     max_phrase_len: int = MAX_ACTION_PHRASE_LEN
     vocab_size: int = VOCAB_SIZE
+    # Zero Invoker's own facing (self_cont[9:11]) inside the model. checkpoint5000 learned
+    # "keep walking where you face" from it and wandered in live play (feedback loop).
+    # Stored in the checkpoint cfg, so serving applies it automatically.
+    drop_self_facing: bool = False
 
     @classmethod
     def from_preset(
@@ -48,6 +54,7 @@ class ModelConfig:
         preset: str,
         context_len: int = 32,
         d_model_override: int | None = None,
+        drop_self_facing: bool = False,
     ) -> ModelConfig:
         presets = {
             "small": cls(
@@ -59,6 +66,7 @@ class ModelConfig:
                 d_ff=768,
                 dropout=0.1,
                 context_len=context_len,
+                drop_self_facing=drop_self_facing,
             ),
             "base": cls(
                 d_model=384,
@@ -69,6 +77,7 @@ class ModelConfig:
                 d_ff=1280,
                 dropout=0.1,
                 context_len=context_len,
+                drop_self_facing=drop_self_facing,
             ),
             "large": cls(
                 d_model=512,
@@ -79,6 +88,7 @@ class ModelConfig:
                 d_ff=2048,
                 dropout=0.1,
                 context_len=context_len,
+                drop_self_facing=drop_self_facing,
             ),
         }
         if preset not in presets:
@@ -94,6 +104,7 @@ class ModelConfig:
                 d_ff=d_model_override * 4,
                 dropout=cfg.dropout,
                 context_len=context_len,
+                drop_self_facing=drop_self_facing,
             )
         return cfg
 
@@ -122,6 +133,7 @@ class SpatialEntityEncoder(nn.Module):
         super().__init__()
         d = cfg.d_model
         self.d_model = d
+        self.drop_self_facing = bool(cfg.drop_self_facing)
 
         # Discrete ID embeddings (index 0 always reserved for empty/padding)
         self.hero_emb = nn.Embedding(HERO_VOCAB_SIZE, 32, padding_idx=0)
@@ -214,8 +226,12 @@ class SpatialEntityEncoder(nn.Module):
         orbs_flat = self.orb_emb(flat("inv_active_orbs")).reshape(bk, 3 * 16)
         slots_flat = self.spell_emb(flat("inv_invoked_slots")).reshape(bk, 2 * 24)
         aegis_emb = self.target_emb(flat("aegis_target_idx"))
+        self_cont = flat("self_cont")
+        if self.drop_self_facing:
+            self_cont = self_cont.clone()
+            self_cont[..., SELF_FACING_SLICE] = 0.0
         self_tok = self.self_proj(
-            torch.cat([flat("self_cont"), inv_item_pool, orbs_flat, slots_flat, aegis_emb], dim=-1)
+            torch.cat([self_cont, inv_item_pool, orbs_flat, slots_flat, aegis_emb], dim=-1)
         ).unsqueeze(1)  # [BK, 1, D]
         self_mask = torch.ones((bk, 1), dtype=torch.bool, device=self_tok.device)
 

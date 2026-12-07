@@ -16,10 +16,13 @@ from torch.utils.data import DataLoader
 from injoker_train.dataset import create_dataloaders
 from injoker_train.features import RTG_SCALE
 from injoker_train.loss import WeightedActionLoss
-from injoker_train.model import InvokerDecisionTransformer, ModelConfig
+from injoker_train.model import SELF_FACING_SLICE, InvokerDecisionTransformer, ModelConfig
 from injoker_train.tokens import (
     ACTION_ATTACK_MOVE,
     ACTION_ATTACK_TARGET,
+    ACTION_MOVE_POSITION,
+    POLAR_ANGLE_END,
+    POLAR_ANGLE_START,
     CAST_ACTION_TYPE_IDS,
     COMBAT_SPELL_TOKEN_IDS,
     DELAY_END,
@@ -82,6 +85,32 @@ class QualitativeFrame:
 
 
 @dataclass(frozen=True)
+class MoveAngleProbe:
+    """Live-regime (K=1) MovePosition angle accuracy (32 bins): real facing vs. uniformly random facing.
+
+    The `random facing` numbers are what matters for live play: a model that only copies its own
+    facing (checkpoint5000) drops to chance there (mean err ~8 bins, within+-1 ~9%).
+    """
+
+    moves: int
+    real_mean_err: float
+    real_within1: float
+    blind_mean_err: float
+    blind_within1: float
+    blind_within3: float
+
+
+def _angle_bin_errors(logits: torch.Tensor, targets: torch.Tensor, move_mask: torch.Tensor) -> torch.Tensor:
+    """Circular bin error between predicted and human PolarAngle at phrase pos 1 for MovePosition steps."""
+    pred = logits[:, :, 1, POLAR_ANGLE_START : POLAR_ANGLE_END + 1].argmax(dim=-1)
+    human = (targets[:, :, 1] - POLAR_ANGLE_START).clamp(0, POLAR_ANGLE_END - POLAR_ANGLE_START)
+    n_bins = POLAR_ANGLE_END - POLAR_ANGLE_START + 1
+    d = (pred - human).abs()
+    d = torch.minimum(d, n_bins - d)
+    return d[move_mask].float()
+
+
+@dataclass(frozen=True)
 class EvalMetrics:
     val_loss: float
     overall_token_acc: float
@@ -94,6 +123,7 @@ class EvalMetrics:
     combat_spell_top3_acc: float = 0.0
     target_top3_acc: float = 0.0
     action_dist: ActionDistribution | None = None
+    move_angle: MoveAngleProbe | None = None
     rtg_sensitivity: RtgSensitivity | None = None
     qualitative_samples: list[QualitativeFrame] = field(default_factory=list)
 
@@ -271,6 +301,7 @@ def evaluate_model(
     max_batches: int | None = None,
     rtg_probe_batches: int = 4,
     qualitative_per_group: int = 0,
+    facing_probe_batches: int = 50,
 ) -> EvalMetrics:
     """Computes Tier-1 offline metrics: loss, Top-1/Top-3 accuracies, action distribution,
     RTG sensitivity probe, and optional qualitative frame comparisons."""
@@ -304,6 +335,10 @@ def evaluate_model(
     raw_non_action_pos0 = 0
     human_invoke_count = 0
     model_invoke_count = 0
+
+    real_errs: list[torch.Tensor] = []
+    blind_errs: list[torch.Tensor] = []
+    probe_gen = torch.Generator(device="cpu").manual_seed(1234)
 
     combat_samples: list[QualitativeFrame] = []
     target_samples: list[QualitativeFrame] = []
@@ -352,6 +387,32 @@ def evaluate_model(
         target_tokens += int(target_mask.sum().item())
         target_correct += int((correct & target_mask).sum().item())
         target_top3_correct += int((correct_top3 & target_mask).sum().item())
+
+        # MoveAngle probe in the LIVE regime: every step evaluated alone (K=1, no state/action
+        # history, exactly what injoker-serve runs), with the real facing vs. a random facing.
+        move_mask = step_mask & (targets[:, :, 0] == ACTION_MOVE_POSITION)
+        if b_idx < facing_probe_batches and bool(move_mask.any()):
+            sel = move_mask.reshape(-1)
+            k1 = {
+                key: val.reshape(-1, 1, *val.shape[2:])[sel]
+                for key, val in batch.items()
+                if torch.is_tensor(val) and val.dim() >= 2 and val.shape[:2] == step_mask.shape
+            }
+            k1["step_mask"] = torch.ones((int(sel.sum()), 1), dtype=torch.bool, device=device)
+            k1_targets = k1["action_target"]
+            k1_mask = k1["step_mask"]
+            with autocast_ctx:
+                real_logits = model(k1)
+            real_errs.append(_angle_bin_errors(real_logits.float(), k1_targets, k1_mask).cpu())
+            blind = dict(k1)
+            blind["self_cont"] = k1["self_cont"].clone()
+            ang = torch.rand(blind["self_cont"].shape[:2], generator=probe_gen) * (2.0 * math.pi)
+            ang = ang.to(device=device, dtype=blind["self_cont"].dtype)
+            blind["self_cont"][..., SELF_FACING_SLICE.start] = torch.sin(ang)
+            blind["self_cont"][..., SELF_FACING_SLICE.start + 1] = torch.cos(ang)
+            with autocast_ctx:
+                blind_logits = model(blind)
+            blind_errs.append(_angle_bin_errors(blind_logits.float(), k1_targets, k1_mask).cpu())
 
         # Action distribution over FSM-valid pos 0 opening actions + raw non-action rate + Invoke frequency
         open_valid = step_mask & (targets[:, :, 0] != PAD_ID)
@@ -485,6 +546,18 @@ def evaluate_model(
         mode_collapse_warning=collapse,
     )
 
+    move_angle = None
+    if real_errs:
+        re_all, be_all = torch.cat(real_errs), torch.cat(blind_errs)
+        move_angle = MoveAngleProbe(
+            moves=int(re_all.numel()),
+            real_mean_err=float(re_all.mean()),
+            real_within1=float((re_all <= 1).float().mean()),
+            blind_mean_err=float(be_all.mean()),
+            blind_within1=float((be_all <= 1).float().mean()),
+            blind_within3=float((be_all <= 3).float().mean()),
+        )
+
     return EvalMetrics(
         val_loss=(loss_sum / valid_batches) if valid_batches > 0 else 0.0,
         overall_token_acc=(total_correct / total_tokens) if total_tokens > 0 else 0.0,
@@ -497,6 +570,7 @@ def evaluate_model(
         combat_spell_top3_acc=(combat_top3_correct / combat_tokens) if combat_tokens > 0 else 0.0,
         target_top3_acc=(target_top3_correct / target_tokens) if target_tokens > 0 else 0.0,
         action_dist=action_dist,
+        move_angle=move_angle,
         rtg_sensitivity=rtg_sens,
         qualitative_samples=[*combat_samples, *target_samples],
     )
@@ -524,6 +598,16 @@ def format_eval_report(
             f"raw_eos@pos0={ad.raw_non_action_pos0_pct * 100:.1f}% "
             f"invoke/1k=(human:{ad.human_invoke_per_1k:.1f}, model:{ad.model_invoke_per_1k:.1f}) | "
             f"Human[{h_str}] vs FSM_Model[{m_str}]"
+        )
+
+    if metrics.move_angle is not None:
+        ma = metrics.move_angle
+        # Chance level over 32 bins: mean err 8.0, within+-1 = 3/32 = 9.4%.
+        flag = "WARN_FACING_SHORTCUT" if ma.blind_within1 < 0.20 else "OK"
+        lines.append(
+            f"[{header} MOVE K=1] status={flag} n={ma.moves} | real_facing: err={ma.real_mean_err:.2f}bins "
+            f"within1={ma.real_within1 * 100:.1f}% | RANDOM_facing (live-relevant): err={ma.blind_mean_err:.2f}bins "
+            f"within1={ma.blind_within1 * 100:.1f}% within3={ma.blind_within3 * 100:.1f}% (chance: 8.00 / 9.4%)"
         )
 
     if metrics.rtg_sensitivity is not None:
@@ -565,6 +649,7 @@ def main() -> None:
     parser.add_argument("--rtg-probe-batches", type=int, default=4)
     parser.add_argument("--no-rtg-probe", action="store_true")
     parser.add_argument("--save-report", type=str, default=None)
+    parser.add_argument("--facing-probe-batches", type=int, default=50)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -593,6 +678,7 @@ def main() -> None:
         device=device,
         rtg_probe_batches=probe_batches,
         qualitative_per_group=args.qualitative_samples,
+        facing_probe_batches=args.facing_probe_batches,
     )
 
     report = format_eval_report(
