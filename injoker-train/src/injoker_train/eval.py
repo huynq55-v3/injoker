@@ -665,6 +665,7 @@ def main() -> None:
         val_ratio=args.val_ratio,
         seed=args.seed,
         allow_single_match=args.allow_single_match,
+        pre_order_shift=cfg.pre_order_state,
     )
 
     model = InvokerDecisionTransformer(cfg).to(device)

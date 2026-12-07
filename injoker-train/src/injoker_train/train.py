@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 from contextlib import nullcontext
 import math
 from pathlib import Path
@@ -142,6 +143,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Zero Invoker's own facing input (fixes the 'walk where you face' shortcut of checkpoint5000)",
     )
     p.add_argument(
+        "--pre-order-state",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Pair each action with the state *before* it (row i-1) instead of the post-order "
+        "snapshot of the same row. Removes the facing / is_attacking / orb answer leaks. "
+        "--no-pre-order-state restores the old pairing.",
+    )
+    p.add_argument(
         "--facing-probe-batches",
         type=int,
         default=50,
@@ -179,6 +188,7 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
         seed=args.seed,
         num_workers=args.num_workers,
         allow_single_match=args.smoke_overfit,
+        pre_order_shift=args.pre_order_state,
     )
 
     cfg = ModelConfig.from_preset(
@@ -187,6 +197,7 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
         d_model_override=args.d_model,
         drop_self_facing=args.drop_self_facing,
     )
+    cfg = dataclasses.replace(cfg, pre_order_state=bool(args.pre_order_state))
     model = InvokerDecisionTransformer(cfg).to(device)
     param_count = model.count_parameters()
 
@@ -207,7 +218,7 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
 
     print(
         f"[INIT] device={device} amp={amp_dtype} preset={args.preset} "
-        f"ctx={args.context_len} drop_self_facing={cfg.drop_self_facing} "
+        f"ctx={args.context_len} drop_self_facing={cfg.drop_self_facing} pre_order_state={cfg.pre_order_state} "
         f"params={param_count:,} ({param_count / 1e6:.2f}M) | "
         f"matches={ds_info['num_matches']} (train={len(ds_info['train_match_ids'])}, "
         f"val={len(ds_info['val_match_ids'])}) | "

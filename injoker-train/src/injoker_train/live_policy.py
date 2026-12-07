@@ -266,14 +266,16 @@ class SlotContext:
     nearest_unit_dist: float = math.inf
     nearest_ally_creep_dist: float = math.inf
     nearest_enemy_dist: float = math.inf
+    active_orbs: tuple[int, ...] = ()
 
 
 class LiveStateEncoder:
     """Canonicalizes a live Dota 2 JSON observation into `schema_version=2` model tensors."""
 
-    def __init__(self) -> None:
+    def __init__(self, zero_self_attacking: bool = True) -> None:
         self.enemy_mid_key: str | None = None
         self.last_game_time: float | None = None
+        self.zero_self_attacking = bool(zero_self_attacking)
 
     def reset(self) -> None:
         self.enemy_mid_key = None
@@ -810,7 +812,13 @@ class LiveStateEncoder:
         inv_assists = _sf(inv.get("assists"), 0.0) / 30.0
         inv_is_alive = bool(inv.get("is_alive", True))
         inv_respawn = _clip(_sf(inv.get("respawn_time_sec"), 0.0) / 120.0, 0.0, 1.5)
+        # Checkpoints trained on post-order state (pre_order_state=False) saw is_attacking=1 on only
+        # 0.1% of Move rows (the Move had already cancelled the attack; 5.9% one row earlier), learned
+        # "attacking => never move" and live stood in the wave right-clicking until dead. For those,
+        # feed 0 (the value on ~90% of training rows). Pre-order checkpoints get the real flag.
         inv_atk = 1.0 if inv.get("is_attacking", False) else 0.0
+        if self.zero_self_attacking:
+            inv_atk = 0.0
         inv_flags = unpack_status_flags(np.array([_si(inv.get("status_flags"), 0)], dtype=np.int64))[0]
 
         raw_orb_lvls = inv.get("orb_levels") or [0, 0, 0]
@@ -1074,6 +1082,7 @@ class LiveStateEncoder:
             ability_points=ability_points,
             orb_levels=orb_lvls_i,
             active_orb_count=active_orb_count,
+            active_orbs=tuple(int(o) - 1 for o in inv_active_orbs[0] if o > 0),
             invoke_ready=invoke_ready,
             invoked_ready_spells=invoked_ready_spells,
             ready_items=ready_items,
@@ -1161,6 +1170,7 @@ def _build_legality_mask(
     allow_buy: bool = True,
     allow_upgrade: bool = True,
     has_waited: bool = False,
+    blocked_subjects: frozenset[int] = frozenset(),
 ) -> np.ndarray:
     """Combines GrammarFSM validity with live Dota 2 runtime legality (no dead-end branches)."""
     mask = GrammarFSM.valid_token_mask(fsm_state).copy()
@@ -1199,7 +1209,7 @@ def _build_legality_mask(
             ACTION_CAST_TARGET,
             ACTION_CAST_TOGGLE,
         ):
-            if not _legal_subjects_for_cast_kind(cast_id, ctx):
+            if not [s for s in _legal_subjects_for_cast_kind(cast_id, ctx) if s not in blocked_subjects]:
                 mask[cast_id] = False
 
         if not allow_upgrade or not (
@@ -1235,7 +1245,8 @@ def _build_legality_mask(
             return mask
         if pending_action is not None:
             for tok in _legal_subjects_for_cast_kind(pending_action, ctx):
-                mask[tok] = True
+                if tok not in blocked_subjects:
+                    mask[tok] = True
             return mask
         return mask
 
@@ -1253,6 +1264,13 @@ def _build_legality_mask(
         return mask
 
     return mask
+
+
+def _redundant_orb_tokens(orbs: list[int]) -> frozenset[int]:
+    """Orb token whose press would not change the ring (all three active orbs are already that orb)."""
+    if len(orbs) == 3 and orbs[0] == orbs[1] == orbs[2]:
+        return frozenset({ORB_START + orbs[0]})
+    return frozenset()
 
 
 def _subject_to_exec_info(subject_id: int, ctx: SlotContext) -> dict[str, Any]:
@@ -1527,7 +1545,7 @@ class InvokerPolicyRunner:
         self.debias_angles = max(0, int(debias_angles))  # 0 = K=1 with the real facing
         self.ckpt_step = ckpt_step
 
-        self.encoder = LiveStateEncoder()
+        self.encoder = LiveStateEncoder(zero_self_attacking=not getattr(self.cfg, "pre_order_state", False))
         self.history: deque[RollingStep] = deque(maxlen=self.cfg.context_len)
         self.tick_count: int = 0
 
@@ -1789,6 +1807,11 @@ class InvokerPolicyRunner:
         pending_action: int | None = None
         pending_subject: int | None = None
         has_waited = False
+        # Orb ring as it will be after the presses already chosen in this phrase. Replay rows show the
+        # orbs *after* the press (newest orb == pressed orb 96% vs 75% one row earlier), so the model
+        # learned "newest orb is E => press E" and live it spams the same orb forever. Pressing X with
+        # X-X-X active does nothing, so block it.
+        sim_orbs = list(ctx.active_orbs)[-3:]
 
         for step_pos in range(max_new):
             seq_t = torch.tensor([seq_in], dtype=torch.long, device=self.device)
@@ -1814,6 +1837,7 @@ class InvokerPolicyRunner:
                 allow_buy=self.allow_buy,
                 allow_upgrade=self.allow_upgrade,
                 has_waited=has_waited,
+                blocked_subjects=_redundant_orb_tokens(sim_orbs),
             )
             if not bool(mask.any()):
                 mask = GrammarFSM.valid_token_mask(fsm_state)
@@ -1839,6 +1863,8 @@ class InvokerPolicyRunner:
                 GrammarState.EXPECT_SUBJECT_TARGET,
             ):
                 pending_subject = tok
+                if pending_action == ACTION_CAST_NO_TARGET and ORB_START <= tok <= ORB_END:
+                    sim_orbs = (sim_orbs + [tok - ORB_START])[-3:]
             if next_state == GrammarState.EXPECT_ACTION_OR_WAIT:
                 pending_action = None
                 pending_subject = None

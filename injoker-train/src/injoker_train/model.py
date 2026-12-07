@@ -47,6 +47,9 @@ class ModelConfig:
     # "keep walking where you face" from it and wandered in live play (feedback loop).
     # Stored in the checkpoint cfg, so serving applies it automatically.
     drop_self_facing: bool = False
+    # Trained on (state[i-1], action[i]) pairs (see pre_order.py). Serving uses it to decide whether
+    # Invoker's own is_attacking can be fed as-is (True) or must be zeroed (older checkpoints).
+    pre_order_state: bool = False
 
     @classmethod
     def from_preset(

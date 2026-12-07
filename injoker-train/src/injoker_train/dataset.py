@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from injoker_train.pre_order import shift_episode_to_pre_order
 from injoker_train.features import (
     MAX_ACTION_PHRASE_LEN,
     REQUIRED_PARQUET_COLUMNS,
@@ -95,6 +96,7 @@ def load_episodes(
     data_path: str | Path,
     max_phrase_len: int = MAX_ACTION_PHRASE_LEN,
     verbose: bool = True,
+    pre_order_shift: bool = False,
 ) -> dict[int, MatchEpisode]:
     """Reads Parquet shard(s) incrementally, validates schema_version=2, and builds MatchEpisodes."""
     files = discover_parquet_files(data_path)
@@ -149,6 +151,7 @@ def load_episodes(
         raise ValueError(f"Loaded 0 rows across {len(files)} Parquet file(s) at {data_path}")
 
     episodes: dict[int, MatchEpisode] = {}
+    shift_stats: dict[str, int] = {}
     for mid in sorted(match_chunks.keys()):
         chunks = match_chunks.pop(mid)
         if len(chunks) == 1:
@@ -170,7 +173,19 @@ def load_episodes(
                 ep_data[key] = merged
             ep_len = len(all_steps)
         del chunks
+        if pre_order_shift and ep_len > 1:
+            ep_data = shift_episode_to_pre_order(ep_data, shift_stats)
+            ep_len -= 1
         episodes[mid] = MatchEpisode(match_id=mid, length=ep_len, data=ep_data)
+
+    if pre_order_shift and verbose:
+        n_t = max(1, shift_stats.get("target_tokens", 0))
+        print(
+            f"[LOAD] pre-order shift: rows={shift_stats.get('rows', 0):,} | target tokens={n_t:,} "
+            f"remapped={shift_stats.get('target_slot_changed', 0) / n_t:.1%} "
+            f"unmatched={shift_stats.get('target_unmatched', 0) / n_t:.1%}",
+            flush=True,
+        )
 
     gc.collect()
     return episodes
@@ -282,9 +297,10 @@ def create_dataloaders(
     num_workers: int = 0,
     allow_single_match: bool = False,
     max_phrase_len: int = MAX_ACTION_PHRASE_LEN,
+    pre_order_shift: bool = False,
 ) -> tuple[DataLoader, DataLoader, dict[str, object]]:
     """Loads Parquet shards, splits by `match_id`, and creates Train/Val DataLoaders."""
-    episodes = load_episodes(data_path, max_phrase_len=max_phrase_len)
+    episodes = load_episodes(data_path, max_phrase_len=max_phrase_len, pre_order_shift=pre_order_shift)
     train_ids, val_ids = split_match_ids(
         list(episodes.keys()),
         val_ratio=val_ratio,
